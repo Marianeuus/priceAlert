@@ -5,10 +5,12 @@ spring:
   application:
     name: alertas-precios
   datasource:
-    url: jdbc:h2:mem:alertas
+    url: ${DB_URL:jdbc:postgresql://localhost:5433/alertas}
+    username: ${DB_USER:alertas}
+    password: ${DB_PASSWORD:alertas}
   jpa:
     hibernate:
-      ddl-auto: update
+      ddl-auto: none   # el esquema lo gestiona Flyway, no Hibernate
   kafka:
     bootstrap-servers: localhost:9092
     producer:

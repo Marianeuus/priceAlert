@@ -2,6 +2,7 @@ package com.example.alertasprecios.kafka;
 
 import com.example.alertasprecios.domain.CambioPrecio;
 import com.example.alertasprecios.service.ProcesadorPrecios;
+import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.kafka.annotation.KafkaListener;
@@ -19,9 +20,12 @@ public class PrecioConsumer {
     }
 
     @KafkaListener(topics = "${app.kafka.topic-precios}")
-    public void recibir(CambioPrecio cambio) {
-        log.info("Recibido cambio de {} ({} -> {})",
-                cambio.productoId(), cambio.precioAnterior(), cambio.precioNuevo());
-        procesador.procesar(cambio);
+    public void recibir(ConsumerRecord<String, CambioPrecio> mensaje) {
+        CambioPrecio cambio = mensaje.value();
+        log.info("Recibido cambio de {} ({} -> {}) [{}-{} offset {}]",
+                cambio.productoId(), cambio.precioAnterior(), cambio.precioNuevo(),
+                mensaje.topic(), mensaje.partition(), mensaje.offset());
+
+        procesador.procesar(cambio, mensaje.topic(), mensaje.partition(), mensaje.offset());
     }
 }

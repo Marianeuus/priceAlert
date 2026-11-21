@@ -3,12 +3,18 @@ package com.example.alertasprecios;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 
+import com.example.alertasprecios.domain.CambioPrecio;
 import com.example.alertasprecios.persistence.AlertaEntity;
 import com.example.alertasprecios.persistence.AlertaRepository;
 import com.example.alertasprecios.persistence.CambioPrecioRepository;
+import com.example.alertasprecios.service.ProcesadorPrecios;
+import java.math.BigDecimal;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
+import org.apache.kafka.common.serialization.StringDeserializer;
+import org.apache.kafka.common.serialization.StringSerializer;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -17,16 +23,28 @@ import org.springframework.http.HttpEntity;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
+import org.springframework.kafka.core.DefaultKafkaConsumerFactory;
+import org.springframework.kafka.core.DefaultKafkaProducerFactory;
+import org.springframework.kafka.core.KafkaTemplate;
+import org.springframework.kafka.test.EmbeddedKafkaBroker;
 import org.springframework.kafka.test.context.EmbeddedKafka;
+import org.springframework.kafka.test.utils.KafkaTestUtils;
 
 /**
  * Test de integración del flujo completo: REST -> Kafka -> consumidor -> BD.
- * Usa un Kafka embebido: no necesita Docker ni un Kafka externo.
+ * Usa un Kafka embebido y H2 en modo PostgreSQL: no necesita Docker.
  */
 @SpringBootTest(
         webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
-        properties = "spring.kafka.bootstrap-servers=${spring.embedded.kafka.brokers}")
-@EmbeddedKafka(partitions = 3, topics = "precios")
+        properties = {
+                "spring.kafka.bootstrap-servers=${spring.embedded.kafka.brokers}",
+                // Los tests usan H2 en modo PostgreSQL, con las mismas migraciones de Flyway
+                "spring.datasource.url=jdbc:h2:mem:alertas_test;MODE=PostgreSQL;DB_CLOSE_DELAY=-1",
+                "spring.datasource.username=sa",
+                "spring.datasource.password=",
+                "spring.datasource.driver-class-name=org.h2.Driver"
+        })
+@EmbeddedKafka(partitions = 3, topics = {"precios", "precios.DLT"})
 class FlujoPreciosIntegrationTest {
 
     @Autowired
@@ -37,6 +55,12 @@ class FlujoPreciosIntegrationTest {
 
     @Autowired
     CambioPrecioRepository cambios;
+
+    @Autowired
+    ProcesadorPrecios procesador;
+
+    @Autowired
+    EmbeddedKafkaBroker broker;
 
     private HttpEntity<String> json(String productoId, String anterior, String nuevo) {
         // Text block (Java 15+)
@@ -105,5 +129,38 @@ class FlujoPreciosIntegrationTest {
         var respuesta = rest.postForEntity("/precios", json("p-malo", "1.00", "0"), String.class);
 
         assertThat(respuesta.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+    }
+
+    @Test
+    void mismoMensajeEntregadoDosVecesGeneraUnaSolaAlerta() {
+        String id = "duplicado-" + UUID.randomUUID();
+        var cambio = new CambioPrecio(id, "Producto duplicado",
+                new BigDecimal("1.00"), new BigDecimal("0.70"), Instant.now());
+        long offset = System.nanoTime();
+
+        // Simulamos que Kafka reentrega el mismo mensaje (mismo topic, partición y offset)
+        procesador.procesar(cambio, "topic-de-prueba", 0, offset);
+        procesador.procesar(cambio, "topic-de-prueba", 0, offset);
+
+        assertThat(alertasDe(id)).hasSize(1);
+    }
+
+    @Test
+    void mensajeMalformadoSeDerivaAlDeadLetterTopic() {
+        // Publicamos directamente en Kafka un mensaje que no es un JSON válido
+        var producerFactory = new DefaultKafkaProducerFactory<>(
+                KafkaTestUtils.producerProps(broker), new StringSerializer(), new StringSerializer());
+        var template = new KafkaTemplate<>(producerFactory);
+        template.send("precios", "clave-mala", "esto no es un json");
+        template.flush();
+
+        // ...y comprobamos que aparece en precios.DLT
+        var props = KafkaTestUtils.consumerProps("test-dlt-" + UUID.randomUUID(), "true", broker);
+        try (var consumer = new DefaultKafkaConsumerFactory<>(
+                props, new StringDeserializer(), new StringDeserializer()).createConsumer()) {
+            consumer.subscribe(List.of("precios.DLT"));
+            var registro = KafkaTestUtils.getSingleRecord(consumer, "precios.DLT", Duration.ofSeconds(30));
+            assertThat(registro.value()).isEqualTo("esto no es un json");
+        }
     }
 }
