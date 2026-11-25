@@ -10,43 +10,65 @@ y genera una alerta cuando el precio varía más de un umbral configurable.
 flowchart LR
     Cliente([Cliente]) -->|POST /precios| API[PreciosController]
     API --> Prod[PrecioProducer]
-    Prod -->|JSON · clave = productoId| Kafka[(Kafka · topic precios)]
+    Prod -->|JSON · clave = productoId| Kafka[(Kafka · precios)]
     Kafka --> Cons[PrecioConsumer]
+    Cons -->|si falla tras 3 reintentos| DLT[(Kafka · precios.DLT)]
     Cons --> Proc[ProcesadorPrecios]
     Proc --> Det[DetectorAlertas]
-    Proc --> BD[(H2)]
+    Proc --> BD[(PostgreSQL)]
     Cliente2([Cliente]) -->|GET /alertas| AC[AlertasController]
     AC --> BD
 ```
 
 1. `POST /precios` valida el cambio de precio y lo publica en el topic `precios` (responde `202 Accepted`).
-2. `PrecioConsumer` lo lee, y `ProcesadorPrecios` guarda el cambio y evalúa la alerta en **una sola transacción**.
+2. `PrecioConsumer` lo lee y `ProcesadorPrecios` guarda el cambio, evalúa la alerta y registra la huella del mensaje en **una sola transacción**.
 3. Si la variación supera el umbral (por defecto un 10 %), se guarda una alerta de `BAJADA` o `SUBIDA`.
-4. `GET /alertas` devuelve las alertas generadas, de la más reciente a la más antigua.
+4. Si un mensaje falla, se reintenta 3 veces y después se envía al **dead letter topic** `precios.DLT`.
+5. `GET /alertas` devuelve las alertas generadas, de la más reciente a la más antigua.
 
 ## Tecnologías
 - Java 17, Spring Boot 3.3 (Web, Validation, Data JPA)
 - Apache Kafka (Spring Kafka), en local con Docker Compose en modo KRaft (sin ZooKeeper)
-- H2 en memoria
+- PostgreSQL 16 con migraciones de **Flyway**
+- Documentación OpenAPI con **springdoc** (Swagger UI)
+- Docker (Dockerfile multi-etapa) y Docker Compose
 - JUnit 5, AssertJ, Awaitility y `@EmbeddedKafka`
 
 ## Novedades de Java 17 usadas
 - **Records** para el evento (`CambioPrecio`, con validaciones en el constructor compacto), las alertas y el DTO de la API
 - **Sealed interface** (`Alerta`), que limita los tipos de alerta posibles a `BajadaImportante` y `SubidaImportante`
 - **Pattern matching con `instanceof`**
-- **Text blocks** en los tests, para el JSON de ejemplo
+- **Text blocks** en los tests y en la documentación de la API
 - `Stream.toList()` y `String.formatted()`
 
 ## Cómo arrancarlo
 
 Requisitos: JDK 17+, Maven y Docker.
 
+### Opción A: infraestructura en Docker y la app desde Maven (desarrollo)
+
 ```bash
-docker compose up -d        # Kafka en localhost:9092
-mvn spring-boot:run         # la app escucha en el puerto 8083 (server.port en application.yml)
+docker compose up -d        # Kafka (localhost:9092) y PostgreSQL (localhost:5433)
+mvn spring-boot:run         # la app escucha en el puerto 8083
 ```
 
+### Opción B: todo en Docker
+
+```bash
+docker compose --profile app up --build -d
+docker compose logs -f app
+```
+
+En ambos casos:
+- API: `http://localhost:8083`
+- **Swagger UI**: `http://localhost:8083/swagger-ui.html`
+- Documentación OpenAPI (JSON): `http://localhost:8083/v3/api-docs`
+
+Para pararlo todo: `docker compose --profile app down` (añade `-v` para borrar también los datos de PostgreSQL).
+
 ### Probar la API
+
+Desde Swagger UI (botón *Try it out*) o con curl:
 
 ```bash
 # Bajada de un 20 %: genera una alerta
@@ -57,6 +79,14 @@ curl -X POST http://localhost:8083/precios \
 # Consultar las alertas
 curl http://localhost:8083/alertas
 ```
+
+Respuesta de `POST /precios`:
+
+![Respuesta de POST /precios](docs/post-precios.png)
+
+Respuesta de `GET /alertas`:
+
+![Respuesta de GET /alertas](docs/get-alertas.png)
 
 Respuesta de ejemplo de `GET /alertas`:
 
@@ -82,6 +112,7 @@ Un precio menor o igual que 0 devuelve `400 Bad Request`.
 | `server.port` | Puerto de la API | `8083` |
 | `app.kafka.topic-precios` | Nombre del topic | `precios` |
 | `app.alertas.umbral-porcentaje` | % de variación que genera alerta | `10` |
+| `DB_URL`, `DB_USER`, `DB_PASSWORD` | Conexión a PostgreSQL (variables de entorno) | `localhost:5433/alertas` (solo desarrollo) |
 
 ## Tests
 
@@ -91,17 +122,25 @@ mvn test
 
 - **Unitarios** (`DetectorAlertasTest`): la lógica de negocio, sin Spring.
 - **Integración** (`FlujoPreciosIntegrationTest`): el flujo REST → Kafka → consumidor → base de datos sobre un
-  **Kafka embebido** (no necesita Docker). Como el consumidor es asíncrono, se usa Awaitility en lugar de `Thread.sleep`.
+  **Kafka embebido** y H2 en modo PostgreSQL, con las mismas migraciones de Flyway (no necesita Docker).
+  Cubre también los mensajes duplicados, los mensajes malformados que van al dead letter topic y la
+  disponibilidad de la documentación OpenAPI. Como el consumidor es asíncrono, se usa Awaitility en lugar de `Thread.sleep`.
 
 ## Decisiones de diseño
 - **Clave del mensaje = `productoId`**: todos los cambios de un mismo producto van a la misma partición y mantienen el orden.
 - **`202 Accepted`** en el endpoint, porque el procesamiento es asíncrono.
-- **`ErrorHandlingDeserializer`**: un mensaje mal formado no bloquea el consumidor.
+- **Idempotencia en el consumidor**: Kafka entrega "al menos una vez", así que cada mensaje procesado deja su huella
+  (topic + partición + offset) en la tabla `mensajes_procesados`, dentro de la misma transacción que el resto de cambios.
+  Un mensaje repetido se ignora. Limitación: no protege contra un cliente que envíe dos veces el mismo `POST`.
+- **Dead letter topic**: tras 3 reintentos, un mensaje que falla va a `precios.DLT` en lugar de bloquear el consumo.
+  Los mensajes que no se pueden deserializar van directamente, sin reintentos.
+- **Flyway gestiona el esquema** (`ddl-auto: none`): los cambios de base de datos son migraciones versionadas.
 - **DTO en la API**: no se expone la entidad JPA directamente.
 - **Lógica de negocio sin Spring** (`DetectorAlertas`), para poder testearla de forma aislada.
+- **Dockerfile multi-etapa** y usuario sin privilegios en la imagen final.
 
 ## Posibles mejoras
-- Dead letter topic para los mensajes que fallan
-- Idempotencia en el consumidor (evitar duplicados si Kafka reentrega un mensaje)
-- Base de datos persistente (PostgreSQL) y migraciones con Flyway
-- Dividirlo en dos servicios (productor y consumidor) y un `Dockerfile` para la app
+- Gestión de productos y alertas por producto con precio objetivo
+- Identificador de evento en el mensaje para deduplicar también los `POST` repetidos
+- Testcontainers con un PostgreSQL real en los tests
+- Dividirlo en dos servicios (productor y consumidor)
