@@ -1,7 +1,6 @@
 package com.example.alertasprecios.persistence;
 
 import com.example.alertasprecios.domain.Alerta;
-import com.example.alertasprecios.domain.BajadaImportante;
 import jakarta.persistence.Entity;
 import jakarta.persistence.GeneratedValue;
 import jakarta.persistence.GenerationType;
@@ -29,7 +28,7 @@ public class AlertaEntity {
 
     public static AlertaEntity desde(Alerta alerta) {
         var e = new AlertaEntity();
-        e.tipo = (alerta instanceof BajadaImportante) ? "BAJADA" : "SUBIDA";
+        e.tipo = alerta.tipo();
         e.productoId = alerta.cambio().productoId();
         e.descripcion = alerta.descripcion();
         e.variacionPorcentaje = alerta.cambio().variacionPorcentaje();

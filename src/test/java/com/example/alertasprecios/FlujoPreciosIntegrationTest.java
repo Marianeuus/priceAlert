@@ -21,6 +21,7 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.client.TestRestTemplate;
 import org.springframework.http.HttpEntity;
 import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.kafka.core.DefaultKafkaConsumerFactory;
@@ -162,5 +163,68 @@ class FlujoPreciosIntegrationTest {
             var registro = KafkaTestUtils.getSingleRecord(consumer, "precios.DLT", Duration.ofSeconds(30));
             assertThat(registro.value()).isEqualTo("esto no es un json");
         }
+    }
+
+    @Test
+    void documentacionOpenApiDisponible() {
+        var respuesta = rest.getForEntity("/v3/api-docs", String.class);
+
+        assertThat(respuesta.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(respuesta.getBody()).contains("/precios", "/alertas");
+    }
+
+    private HttpEntity<String> jsonPlano(String body) {
+        var headers = new HttpHeaders();
+        headers.setContentType(MediaType.APPLICATION_JSON);
+        return new HttpEntity<>(body, headers);
+    }
+
+    private long cambiosGuardados(String productoId) {
+        return cambios.findAll().stream()
+                .filter(c -> c.getProductoId().equals(productoId))
+                .count();
+    }
+
+    @Test
+    void objetivoAlcanzadoGeneraAlertaUnaSolaVez() {
+        String id = "objetivo-" + UUID.randomUUID();
+
+        var guardado = rest.exchange("/objetivos/" + id, HttpMethod.PUT,
+                jsonPlano("{\"precioObjetivo\": 0.90}"), String.class);
+        assertThat(guardado.getStatusCode()).isEqualTo(HttpStatus.OK);
+
+        // 1.00 -> 0.85: baja un 15 % (alerta de bajada) y además llega al objetivo
+        rest.postForEntity("/precios", json(id, "1.00", "0.85"), Void.class);
+        await().atMost(Duration.ofSeconds(20)).untilAsserted(() ->
+                assertThat(alertasDe(id))
+                        .extracting(AlertaEntity::getTipo)
+                        .containsExactlyInAnyOrder("BAJADA", "OBJETIVO_ALCANZADO"));
+
+        // 0.85 -> 0.80: sigue por debajo del objetivo, pero ya estaba alcanzado y la bajada es pequeña
+        rest.postForEntity("/precios", json(id, "0.85", "0.80"), Void.class);
+        await().atMost(Duration.ofSeconds(20)).untilAsserted(() ->
+                assertThat(cambiosGuardados(id)).isEqualTo(2));
+
+        assertThat(alertasDe(id)).hasSize(2);
+    }
+
+    @Test
+    void objetivoInvalidoDevuelve400() {
+        var respuesta = rest.exchange("/objetivos/p-malo", HttpMethod.PUT,
+                jsonPlano("{\"precioObjetivo\": -1}"), String.class);
+
+        assertThat(respuesta.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+    }
+
+    @Test
+    void objetivoDefinidoApareceEnElListado() {
+        String id = "listado-" + UUID.randomUUID();
+
+        rest.exchange("/objetivos/" + id, HttpMethod.PUT,
+                jsonPlano("{\"precioObjetivo\": 1.25}"), String.class);
+
+        var listado = rest.getForEntity("/objetivos", String.class);
+        assertThat(listado.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(listado.getBody()).contains(id);
     }
 }

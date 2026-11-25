@@ -105,6 +105,18 @@ Respuesta de ejemplo de `GET /alertas`:
 
 Un precio menor o igual que 0 devuelve `400 Bad Request`.
 
+### Precio objetivo
+
+```bash
+# Avisar cuando la leche llegue a 0,90 € o menos
+curl -X PUT http://localhost:8083/objetivos/p1 \
+  -H "Content-Type: application/json" \
+  -d '{"precioObjetivo": 0.90}'
+```
+
+La primera vez que un cambio de precio llega a ese valor o baja de él, se genera una alerta
+`OBJETIVO_ALCANZADO`. Si se vuelve a definir el objetivo, la alerta se reactiva.
+
 ## Configuración
 
 | Propiedad | Descripción | Valor por defecto |

@@ -35,4 +35,16 @@ class DetectorAlertasTest {
     void precioInvalidoLanzaExcepcion() {
         assertThrows(IllegalArgumentException.class, () -> cambio("1.00", "0"));
     }
+
+    @Test
+    void precioIgualAlObjetivoGeneraAlertaDeObjetivo() {
+        var alerta = DetectorAlertas.evaluarObjetivo(cambio("1.00", "0.90"), new BigDecimal("0.90"));
+        var objetivo = assertInstanceOf(ObjetivoAlcanzado.class, alerta.orElseThrow());
+        assertEquals("OBJETIVO_ALCANZADO", objetivo.tipo());
+    }
+
+    @Test
+    void precioPorEncimaDelObjetivoNoGeneraAlerta() {
+        assertTrue(DetectorAlertas.evaluarObjetivo(cambio("1.00", "0.95"), new BigDecimal("0.90")).isEmpty());
+    }
 }
